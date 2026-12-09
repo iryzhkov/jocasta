@@ -352,6 +352,11 @@ func schemaTwoDatabase(t *testing.T) (string, string, []string) {
 
 func TestConcurrentOpenersUpgradeOnce(t *testing.T) {
 	path, id, want := schemaTwoDatabase(t)
+	// A symlinked name must share the schema lock with the real path.
+	link := filepath.Join(filepath.Dir(path), "current.db")
+	if e := os.Symlink(path, link); e != nil {
+		t.Fatal(e)
+	}
 	stores := make([]*Store, 3)
 	errs := make([]error, 3)
 	var wg sync.WaitGroup
@@ -359,7 +364,11 @@ func TestConcurrentOpenersUpgradeOnce(t *testing.T) {
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
-			stores[i], errs[i] = Open(Config{Path: path, MinFreeBytes: 1})
+			name := path
+			if i == 1 {
+				name = link
+			}
+			stores[i], errs[i] = Open(Config{Path: name, MinFreeBytes: 1})
 		}(i)
 	}
 	wg.Wait()
@@ -436,6 +445,13 @@ func TestReclaimAfterInterruptedCompaction(t *testing.T) {
 	if e = s.db.QueryRow("PRAGMA freelist_count").Scan(&free); e != nil || free == 0 {
 		t.Fatalf("expected free pages before restart: %d %v", free, e)
 	}
+	s.Close()
+	// Without headroom to vacuum, the server still starts and defers.
+	s, e = Open(Config{Path: path, MinFreeBytes: 1 << 60})
+	if e != nil {
+		t.Fatalf("deferred reclamation blocked startup: %v", e)
+	}
+	requireRevisions(t, s, id, want)
 	s.Close()
 	s, e = Open(Config{Path: path, MinFreeBytes: 1})
 	if e != nil {

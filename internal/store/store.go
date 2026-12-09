@@ -40,14 +40,25 @@ const schemaVersion = 3
 
 // lockSchema serializes schema creation, upgrade and compaction across
 // processes. Waiting openers re-read user_version once they hold it.
+//
+// The lock is a sidecar of the resolved database path, so a symlinked name
+// shares it. It is world-readable and flock works on a read-only descriptor,
+// so a sidecar created by root (an operator's maintenance command) does not
+// lock out the service user. It holds no data.
 func lockSchema(path string) (*os.File, error) {
-	f, err := os.OpenFile(path+".lock", os.O_CREATE|os.O_RDWR, 0600)
+	if resolved, err := filepath.EvalSymlinks(path); err == nil {
+		path = resolved
+	}
+	name := path + ".lock"
+	f, err := os.OpenFile(name, os.O_CREATE|os.O_RDWR, 0644)
 	if err != nil {
-		return nil, err
+		if f, err = os.Open(name); err != nil {
+			return nil, fmt.Errorf("schema lock %s: %w", name, err)
+		}
 	}
 	if err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
 		f.Close()
-		return nil, err
+		return nil, fmt.Errorf("schema lock %s: %w", name, err)
 	}
 	return f, nil
 }
@@ -183,8 +194,11 @@ func Open(cfg Config) (*Store, error) {
 	if converted > 0 {
 		log.Printf("revision compaction: %d revisions converted in %s", converted, time.Since(started).Round(time.Second))
 	}
+	// Reclamation only returns space. A failure (no workspace for VACUUM, a
+	// busy reader) must not keep the server down; the free-page threshold
+	// persists in the file, so the next start retries.
 	if err = s.reclaim(); err != nil {
-		return fail(err)
+		log.Printf("space reclamation deferred: %v", err)
 	}
 	return s, nil
 }
@@ -199,21 +213,36 @@ func (s *Store) reclaim() error {
 			return err
 		}
 	}
-	if free*4 < pages || free*size < 4<<20 {
-		return nil
+	vacuumed := false
+	if free*4 >= pages && free*size >= 4<<20 {
+		usage, err := s.DiskUsage()
+		if err != nil {
+			return err
+		}
+		// VACUUM writes the new database through the WAL: room for one more copy.
+		if usage.FreeBytes-(pages-free)*size < s.cfg.MinFreeBytes {
+			return fmt.Errorf("%d free pages; not enough disk headroom to vacuum", free)
+		}
+		started := time.Now()
+		if _, err = s.db.Exec("VACUUM"); err != nil {
+			return fmt.Errorf("vacuum of %d free pages: %w", free, err)
+		}
+		log.Printf("vacuum reclaimed %d of %d pages in %s", free, pages, time.Since(started).Round(time.Second))
+		vacuumed = true
 	}
-	started := time.Now()
-	if _, err := s.db.Exec("VACUUM"); err != nil {
-		return fmt.Errorf("vacuum of %d free pages: %w", free, err)
+	// Truncate the WAL that VACUUM wrote through, or a large one left by an
+	// earlier start whose truncation a reader deferred; otherwise a WAL is
+	// left to normal checkpoints.
+	if st, err := os.Stat(s.cfg.Path + "-wal"); !vacuumed && (err != nil || st.Size() <= 64<<20) {
+		return nil
 	}
 	var busy, logged, checkpointed int64
 	if err := s.db.QueryRow("PRAGMA wal_checkpoint(TRUNCATE)").Scan(&busy, &logged, &checkpointed); err != nil {
 		return err
 	}
-	log.Printf("vacuum reclaimed %d of %d pages in %s", free, pages, time.Since(started).Round(time.Second))
 	if busy != 0 {
-		// A reader held the WAL; later checkpoints finish the work and
-		// journal_size_limit then truncates the file.
+		// A reader held the WAL. Writes reset it later and journal_size_limit
+		// then truncates it; an idle service retries at its next start.
 		log.Printf("WAL truncation deferred: %d of %d frames checkpointed while a reader was active", checkpointed, logged)
 	}
 	return nil

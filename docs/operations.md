@@ -73,7 +73,9 @@ storage can exceed those objectives.
 To recover, stop writes, preserve the damaged database and its WAL, select and
 record a verified backup timestamp, and restore into an empty isolated instance.
 Run SQLite integrity checks, verify known IDs/revisions/aliases and receipt
-replays, then `jocastad reindex --db RESTORED_DB` and test search. Reconcile writes
+replays, then `jocastad reindex --db RESTORED_DB` and test search. A schema 3
+`reindex` refuses an older recovery point: first start a schema 3 server on the
+isolated copy, which upgrades it, or use the binary matching its schema. Reconcile writes
 newer than the recovery point before replacing production data. Report that loss
 window explicitly. Immutable revisions do not eliminate backup loss.
 
@@ -108,7 +110,12 @@ Only the server (`jocastad serve`) creates or upgrades a database. The
 maintenance commands (`backup`, `reindex`, `archive-inactive`) may run beside a
 live server, so they never migrate: they refuse any schema but 3. Stop every
 older server before starting the new one. Openers serialize schema work on
-`jocasta.db.lock` next to the database, so concurrent starts upgrade once.
+`jocasta.db.lock` next to the database, so concurrent starts upgrade once;
+any other opener, including a maintenance command, waits until the upgrade,
+compaction and VACUUM finish. Run maintenance commands as the service user
+(UID 10001 in the image) so they do not leave root-owned files beside the
+database. If space reclamation cannot run (no disk headroom, a busy reader),
+the server logs it and starts anyway; the next start retries.
 
 The server does not listen until this finishes; progress is logged every 2048
 revisions. Whenever a quarter of the file (and at least 4 MiB) is free pages,
