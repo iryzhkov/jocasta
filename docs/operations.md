@@ -114,7 +114,10 @@ older server before starting the new one. Openers serialize schema work on
 any other opener, including a maintenance command, waits until the upgrade,
 compaction and VACUUM finish. Run maintenance commands as the service user
 (UID 10001 in the image) so they do not leave root-owned files beside the
-database. If space reclamation cannot run (no disk headroom, a busy reader),
+database. The lock file holds no data and is created mode 0644, which the
+service can open read-only. If an older or umask-restricted run left it
+unreadable, repair it in place with `chmod 0644 jocasta.db.lock` (or `chown
+10001:10001`) while no opener is running; do not delete it under a live opener. If space reclamation cannot run (no disk headroom, a busy reader),
 the server logs it and starts anyway; the next start retries.
 
 The server does not listen until this finishes; progress is logged every 2048

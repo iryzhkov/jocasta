@@ -387,6 +387,29 @@ func TestConcurrentOpenersUpgradeOnce(t *testing.T) {
 	}
 }
 
+func TestSymlinkedOpenerUsesTheResolvedPath(t *testing.T) {
+	path, id, want := schemaTwoDatabase(t)
+	link := filepath.Join(t.TempDir(), "current.db")
+	if e := os.Symlink(path, link); e != nil {
+		t.Fatal(e)
+	}
+	s, e := Open(Config{Path: link, MinFreeBytes: 1})
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer s.Close()
+	for pattern, n := range map[string]int{path + ".pre-v3.*.db": 1, link + ".pre-v3.*.db": 0, path + ".lock": 1, link + ".lock": 0} {
+		if got, _ := filepath.Glob(pattern); len(got) != n {
+			t.Fatalf("%s: %v", pattern, got)
+		}
+	}
+	st, e := os.Stat(path + ".lock")
+	if e != nil || st.Mode().Perm() != 0644 {
+		t.Fatalf("lock mode %v %v", st.Mode(), e)
+	}
+	requireRevisions(t, s, id, want)
+}
+
 func TestMaintenanceOpenNeverUpgrades(t *testing.T) {
 	path, id, want := schemaTwoDatabase(t)
 	if _, e := Open(Config{Path: path, MinFreeBytes: 1, Maintenance: true}); e == nil || !strings.Contains(e.Error(), "maintenance needs schema 3") {

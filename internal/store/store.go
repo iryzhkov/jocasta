@@ -46,12 +46,12 @@ const schemaVersion = 3
 // so a sidecar created by root (an operator's maintenance command) does not
 // lock out the service user. It holds no data.
 func lockSchema(path string) (*os.File, error) {
-	if resolved, err := filepath.EvalSymlinks(path); err == nil {
-		path = resolved
-	}
 	name := path + ".lock"
 	f, err := os.OpenFile(name, os.O_CREATE|os.O_RDWR, 0644)
-	if err != nil {
+	if err == nil {
+		// The umask may have narrowed the mode; only the owner can widen it.
+		f.Chmod(0644)
+	} else {
 		if f, err = os.Open(name); err != nil {
 			return nil, fmt.Errorf("schema lock %s: %w", name, err)
 		}
@@ -80,6 +80,11 @@ func Open(cfg Config) (*Store, error) {
 	}
 	if cfg.MinFreeBytes == 0 {
 		cfg.MinFreeBytes = 1 << 30
+	}
+	// Resolve a symlinked name once, so the lock, migration backup, WAL and
+	// disk checks all refer to the file SQLite actually opens.
+	if resolved, err := filepath.EvalSymlinks(cfg.Path); err == nil {
+		cfg.Path = resolved
 	}
 	if cfg.Maintenance {
 		if _, err := os.Stat(cfg.Path); err != nil {
