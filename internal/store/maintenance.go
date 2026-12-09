@@ -53,6 +53,7 @@ func (s *Store) ArchiveInactive(ctx context.Context, days int) (int, error) {
 		if err = s.checkBudget(int64(len(encodedSnapshot))*8 + 65536); err != nil {
 			return 0, err
 		}
+		prior := d.Content
 		d.Revision++
 		d.Archived = true
 		d.Actor = "system:inactivity"
@@ -62,7 +63,7 @@ func (s *Store) ArchiveInactive(ctx context.Context, days int) (int, error) {
 		if _, err = tx.ExecContext(ctx, "UPDATE documents SET revision=?,archived=1,updated_at=?,snapshot=? WHERE id=?", d.Revision, d.UpdatedAt, string(raw), d.ID); err != nil {
 			return 0, err
 		}
-		if _, err = tx.ExecContext(ctx, "INSERT INTO revisions VALUES(?,?,?)", d.ID, d.Revision, string(raw)); err != nil {
+		if err = insertRevision(ctx, tx, d, &prior); err != nil {
 			return 0, err
 		}
 	}

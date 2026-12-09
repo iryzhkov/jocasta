@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"strings"
@@ -27,7 +28,46 @@ import (
 type Config struct {
 	Path                                            string
 	MaxDocumentBytes, MaxStorageBytes, MinFreeBytes int64
+	// Maintenance marks a command that may run beside a live server, such as
+	// `jocastad backup`. It never creates, upgrades or compacts the database
+	// and refuses any schema but the current one: only the server upgrades,
+	// so an older server is never left running on a newer schema.
+	Maintenance bool
 }
+
+// schemaVersion is the user_version this binary reads and writes.
+const schemaVersion = 3
+
+// lockSchema serializes schema creation, upgrade and compaction across
+// processes. Waiting openers re-read user_version once they hold it.
+//
+// The lock is a sidecar of the resolved database path, so a symlinked name
+// shares it. It is world-readable and flock works on a read-only descriptor,
+// so a sidecar created by root (an operator's maintenance command) does not
+// lock out the service user. It holds no data.
+func lockSchema(path string) (*os.File, error) {
+	name := path + ".lock"
+	f, err := os.OpenFile(name, os.O_CREATE|os.O_RDWR, 0644)
+	if err == nil {
+		// The umask may have narrowed the mode; only the owner can widen it.
+		if err = f.Chmod(0644); err != nil {
+			if info, serr := f.Stat(); serr != nil || info.Mode().Perm()&0044 != 0044 {
+				f.Close()
+				return nil, fmt.Errorf("schema lock %s is not world-readable (chmod 0644 it): %w", name, err)
+			}
+		}
+	} else {
+		if f, err = os.Open(name); err != nil {
+			return nil, fmt.Errorf("schema lock %s: %w", name, err)
+		}
+	}
+	if err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
+		f.Close()
+		return nil, fmt.Errorf("schema lock %s: %w", name, err)
+	}
+	return f, nil
+}
+
 type Store struct {
 	db        *sql.DB
 	cfg       Config
@@ -46,9 +86,30 @@ func Open(cfg Config) (*Store, error) {
 	if cfg.MinFreeBytes == 0 {
 		cfg.MinFreeBytes = 1 << 30
 	}
-	if err := os.MkdirAll(filepath.Dir(cfg.Path), 0700); err != nil {
+	// Resolve a symlinked name once, so the lock, migration backup, WAL and
+	// disk checks all refer to the file SQLite actually opens.
+	if resolved, err := filepath.EvalSymlinks(cfg.Path); err == nil {
+		cfg.Path = resolved
+	} else if info, lerr := os.Lstat(cfg.Path); lerr == nil && info.Mode()&os.ModeSymlink != 0 {
+		// Creating through a dangling link would lock the alias, not the target.
+		return nil, fmt.Errorf("database path %s is a dangling symlink", cfg.Path)
+	}
+	// The driver treats everything after '?' as connection parameters.
+	if strings.ContainsRune(cfg.Path, '?') {
+		return nil, fmt.Errorf("database path %s must not contain '?'", cfg.Path)
+	}
+	if cfg.Maintenance {
+		if _, err := os.Stat(cfg.Path); err != nil {
+			return nil, fmt.Errorf("maintenance requires an existing database: %w", err)
+		}
+	} else if err := os.MkdirAll(filepath.Dir(cfg.Path), 0700); err != nil {
 		return nil, err
 	}
+	lock, err := lockSchema(cfg.Path)
+	if err != nil {
+		return nil, err
+	}
+	defer lock.Close()
 	file, err := os.OpenFile(cfg.Path, os.O_CREATE|os.O_RDWR, 0600)
 	if err != nil {
 		return nil, err
@@ -69,49 +130,139 @@ func Open(cfg Config) (*Store, error) {
 	if err = db.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
 		return fail(err)
 	}
-	if version > 2 {
-		return fail(fmt.Errorf("unsupported database schema %d; binary supports 2", version))
+	if version > schemaVersion {
+		return fail(fmt.Errorf("unsupported database schema %d; binary supports %d", version, schemaVersion))
 	}
-	if _, err = db.Exec("PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;"); err != nil {
+	if cfg.Maintenance && version != schemaVersion {
+		return fail(fmt.Errorf("database schema %d; maintenance needs schema %d: stop older servers, then start this version's server to upgrade", version, schemaVersion))
+	}
+	// journal_size_limit truncates the WAL after checkpoints, so a large
+	// transaction such as VACUUM does not leave a large WAL file behind.
+	if _, err = db.Exec("PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON; PRAGMA journal_size_limit=67108864;"); err != nil {
 		return fail(err)
 	}
 	if version == 0 {
 		_, err = db.Exec(`BEGIN IMMEDIATE;
  CREATE TABLE IF NOT EXISTS documents(id TEXT PRIMARY KEY, revision INTEGER NOT NULL, path TEXT NOT NULL UNIQUE, title TEXT NOT NULL, kind TEXT NOT NULL, archived INTEGER NOT NULL, updated_at TEXT NOT NULL, snapshot TEXT NOT NULL);
- CREATE TABLE IF NOT EXISTS revisions(id TEXT NOT NULL, revision INTEGER NOT NULL, snapshot TEXT NOT NULL, PRIMARY KEY(id,revision));
+ CREATE TABLE IF NOT EXISTS revisions(id TEXT NOT NULL, revision INTEGER NOT NULL, snapshot TEXT NOT NULL, encoding INTEGER, body BLOB, PRIMARY KEY(id,revision));
  CREATE TABLE IF NOT EXISTS paths(path TEXT PRIMARY KEY,id TEXT NOT NULL REFERENCES documents(id));
  CREATE TABLE IF NOT EXISTS receipts(actor TEXT NOT NULL,key TEXT NOT NULL,digest TEXT NOT NULL,response TEXT NOT NULL,created_at TEXT NOT NULL,PRIMARY KEY(actor,key));
  CREATE TABLE IF NOT EXISTS activity(id TEXT PRIMARY KEY, last_active TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS state(singleton INTEGER PRIMARY KEY CHECK(singleton=1),generation INTEGER NOT NULL);
  INSERT OR IGNORE INTO state VALUES(1,0);
- CREATE VIRTUAL TABLE IF NOT EXISTS search USING fts5(id UNINDEXED,path,title,content,tokenize='unicode61');
+ ` + createSearch + `
  CREATE TABLE search_rows(rowid INTEGER PRIMARY KEY,id TEXT NOT NULL UNIQUE);
- PRAGMA user_version=2; COMMIT;`)
+ PRAGMA user_version=3; COMMIT;`)
 		if err != nil {
 			return fail(err)
 		}
 	}
-	if version == 1 {
-		// Backup the authoritative database through SQLite before changing its schema.
-		backup := cfg.Path + ".pre-v2." + time.Now().UTC().Format("20060102T150405.000000000") + ".db"
+	// Back up the authoritative database through SQLite before changing its schema.
+	backupBefore := func(schema int) (string, error) {
+		backup := fmt.Sprintf("%s.pre-v%d.%s.db", cfg.Path, schema, time.Now().UTC().Format("20060102T150405.000000000"))
 		usage, e := s.DiskUsage()
+		if e != nil {
+			return "", e
+		}
+		if usage.FreeBytes-usage.DatabaseBytes-usage.WALBytes < cfg.MinFreeBytes {
+			return "", &api.Error{Code: "storage_full", Message: "insufficient migration backup headroom"}
+		}
+		started := time.Now()
+		if e = s.Backup(context.Background(), backup); e != nil {
+			return "", fmt.Errorf("pre-migration backup: %w", e)
+		}
+		log.Printf("schema %d migration: pre-migration backup %s written in %s", schema, backup, time.Since(started).Round(time.Second))
+		return backup, nil
+	}
+	if version == 1 {
+		backup, e := backupBefore(2)
 		if e != nil {
 			return fail(e)
 		}
-		if usage.FreeBytes-usage.DatabaseBytes-usage.WALBytes < cfg.MinFreeBytes {
-			return fail(&api.Error{Code: "storage_full", Message: "insufficient migration backup headroom"})
-		}
-		if e = s.Backup(context.Background(), backup); e != nil {
-			return fail(fmt.Errorf("pre-migration backup: %w", e))
-		}
 		if _, e = db.Exec("BEGIN IMMEDIATE; CREATE TABLE search_rows(rowid INTEGER PRIMARY KEY,id TEXT NOT NULL UNIQUE); INSERT INTO search_rows SELECT rowid,id FROM search; PRAGMA user_version=2; COMMIT;"); e != nil {
 			return fail(fmt.Errorf("schema 2 migration failed; backup %s: %w", backup, e))
+		}
+		version = 2
+	}
+	if version == 2 {
+		// Schema 3 stores revision content compressed and delta-encoded (see
+		// revisions.go); existing rows keep their full JSON until compacted
+		// below. It also rebuilds the full-text index without its own copy of
+		// every document's text.
+		backup, e := backupBefore(3)
+		if e != nil {
+			return fail(e)
+		}
+		if _, e = db.Exec("BEGIN IMMEDIATE; ALTER TABLE revisions ADD COLUMN encoding INTEGER; ALTER TABLE revisions ADD COLUMN body BLOB; DROP TABLE search; " + createSearch + " DELETE FROM search_rows; " + fillSearch + " UPDATE state SET generation=generation+1 WHERE singleton=1; PRAGMA user_version=3; COMMIT;"); e != nil {
+			return fail(fmt.Errorf("schema 3 migration failed; backup %s: %w", backup, e))
 		}
 	}
 	if _, err = db.Exec("CREATE TABLE IF NOT EXISTS activity(id TEXT PRIMARY KEY,last_active TEXT NOT NULL); INSERT OR IGNORE INTO activity SELECT id,strftime('%Y-%m-%dT%H:%M:%fZ','now') FROM documents;"); err != nil {
 		return fail(err)
 	}
+	if cfg.Maintenance {
+		return s, nil
+	}
+	started := time.Now()
+	converted, err := s.compactRevisions(context.Background())
+	if err != nil {
+		return fail(fmt.Errorf("revision compaction: %w", err))
+	}
+	if converted > 0 {
+		log.Printf("revision compaction: %d revisions converted in %s", converted, time.Since(started).Round(time.Second))
+	}
+	// Reclamation only returns space. A failure (no workspace for VACUUM, a
+	// busy reader) must not keep the server down; the free-page threshold
+	// persists in the file, so the next start retries.
+	if err = s.reclaim(); err != nil {
+		log.Printf("space reclamation deferred: %v", err)
+	}
 	return s, nil
+}
+
+// reclaim vacuums when at least a quarter of the file (and 4 MiB) is free
+// pages. It keys on the file's state rather than on this run's work, so a
+// restart after compaction but before VACUUM still reclaims the space.
+func (s *Store) reclaim() error {
+	var pages, free, size int64
+	for pragma, v := range map[string]*int64{"page_count": &pages, "freelist_count": &free, "page_size": &size} {
+		if err := s.db.QueryRow("PRAGMA " + pragma).Scan(v); err != nil {
+			return err
+		}
+	}
+	vacuumed := false
+	if free*4 >= pages && free*size >= 4<<20 {
+		usage, err := s.DiskUsage()
+		if err != nil {
+			return err
+		}
+		// VACUUM writes the new database through the WAL: room for one more copy.
+		if usage.FreeBytes-(pages-free)*size < s.cfg.MinFreeBytes {
+			return fmt.Errorf("%d free pages; not enough disk headroom to vacuum", free)
+		}
+		started := time.Now()
+		if _, err = s.db.Exec("VACUUM"); err != nil {
+			return fmt.Errorf("vacuum of %d free pages: %w", free, err)
+		}
+		log.Printf("vacuum reclaimed %d of %d pages in %s", free, pages, time.Since(started).Round(time.Second))
+		vacuumed = true
+	}
+	// Truncate the WAL that VACUUM wrote through, or a large one left by an
+	// earlier start whose truncation a reader deferred; otherwise a WAL is
+	// left to normal checkpoints.
+	if st, err := os.Stat(s.cfg.Path + "-wal"); !vacuumed && (err != nil || st.Size() <= 64<<20) {
+		return nil
+	}
+	var busy, logged, checkpointed int64
+	if err := s.db.QueryRow("PRAGMA wal_checkpoint(TRUNCATE)").Scan(&busy, &logged, &checkpointed); err != nil {
+		return err
+	}
+	if busy != 0 {
+		// A reader held the WAL. Writes reset it later and journal_size_limit
+		// then truncates it; an idle service retries at its next start.
+		log.Printf("WAL truncation deferred: %d of %d frames checkpointed while a reader was active", checkpointed, logged)
+	}
+	return nil
 }
 func (s *Store) Close() error { return s.db.Close() }
 func NormalizePath(path string) (string, error) {
@@ -163,8 +314,18 @@ func Title(d api.Document) string {
 	return string(r)
 }
 
+// The full-text index is contentless (schema 3): it holds only the inverted
+// index and never returns column values, because documents already keeps the
+// text. Rows are therefore keyed by the documents rowid on rebuild, and
+// search_rows maps them back to document IDs.
+const (
+	createSearch = "CREATE VIRTUAL TABLE IF NOT EXISTS search USING fts5(id UNINDEXED,path,title,content,tokenize='unicode61',content='',contentless_delete=1);"
+	fillSearch   = "INSERT INTO search(rowid,id,path,title,content) SELECT rowid,id,path,title,json_extract(snapshot,'$.content') FROM documents; INSERT INTO search_rows(rowid,id) SELECT rowid,id FROM documents;"
+)
+
 type querier interface {
 	QueryRowContext(context.Context, string, ...any) *sql.Row
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
 }
 
 func resolve(ctx context.Context, q querier, path, id string, revision int64) (api.Document, bool, error) {
@@ -195,18 +356,19 @@ func resolve(ctx context.Context, q querier, path, id string, revision int64) (a
 			return d, false, notFound(sql.ErrNoRows)
 		}
 	}
-	query := "SELECT snapshot FROM documents WHERE id=?"
-	args := []any{id}
 	if revision > 0 {
-		query = "SELECT snapshot FROM revisions WHERE id=? AND revision=?"
-		args = append(args, revision)
-	}
-	var raw string
-	if err := q.QueryRowContext(ctx, query, args...).Scan(&raw); err != nil {
-		return d, false, notFound(err)
-	}
-	if err := json.Unmarshal([]byte(raw), &d); err != nil {
-		return d, false, err
+		var err error
+		if d, err = loadRevision(ctx, q, id, revision); err != nil {
+			return d, false, err
+		}
+	} else {
+		var raw string
+		if err := q.QueryRowContext(ctx, "SELECT snapshot FROM documents WHERE id=?", id).Scan(&raw); err != nil {
+			return d, false, notFound(err)
+		}
+		if err := json.Unmarshal([]byte(raw), &d); err != nil {
+			return d, false, err
+		}
 	}
 	if !allowedPath(ctx, d.Path) {
 		return api.Document{}, false, notFound(sql.ErrNoRows)
@@ -323,6 +485,9 @@ func (s *Store) mutate(ctx context.Context, actor, key string, m api.Mutation, e
 	}
 	var d api.Document
 	var alias bool
+	// superseded is the content of the revision this write replaces; the new
+	// revision is stored as a delta against it.
+	var superseded *string
 	changed := true
 	switch m.Operation {
 	case "create":
@@ -361,6 +526,7 @@ func (s *Store) mutate(ctx context.Context, actor, key string, m api.Mutation, e
 			return empty, &api.Error{Code: "conflict", Message: "document changed; reread and reconcile", ExpectedRevision: m.IfRevision, CurrentRevision: d.Revision, ID: d.ID, Actor: d.Actor}
 		}
 		old := d
+		superseded = &old.Content
 		if edit != nil {
 			start, end := 0, len(d.Content)
 			if edit.Section != nil {
@@ -455,7 +621,7 @@ func (s *Store) mutate(ctx context.Context, actor, key string, m api.Mutation, e
 		if _, err = tx.ExecContext(ctx, "INSERT OR IGNORE INTO paths VALUES(?,?)", d.Path, d.ID); err != nil {
 			return empty, err
 		}
-		if _, err = tx.ExecContext(ctx, "INSERT INTO revisions VALUES(?,?,?)", d.ID, d.Revision, string(snapshot)); err != nil {
+		if err = insertRevision(ctx, tx, d, superseded); err != nil {
 			return empty, err
 		}
 		// A new document cannot have a projection. FTS5's UNINDEXED id is not
@@ -532,10 +698,7 @@ func (s *Store) Reindex(ctx context.Context) error {
 	if _, err = tx.ExecContext(ctx, "DELETE FROM search"); err != nil {
 		return err
 	}
-	if _, err = tx.ExecContext(ctx, "INSERT INTO search(id,path,title,content) SELECT id,path,title,json_extract(snapshot,'$.content') FROM documents"); err != nil {
-		return err
-	}
-	if _, err = tx.ExecContext(ctx, "INSERT INTO search_rows SELECT rowid,id FROM search"); err != nil {
+	if _, err = tx.ExecContext(ctx, fillSearch); err != nil {
 		return err
 	}
 	_, err = tx.ExecContext(ctx, "UPDATE state SET generation=generation+1 WHERE singleton=1")

@@ -59,7 +59,7 @@ func main() {
 	output := fs.String("output", "", "new backup database path")
 	days := fs.Int("days", int(number("JOCASTA_ARCHIVE_AFTER_DAYS", 30)), "inactivity days before archival")
 	fs.Parse(args)
-	cfg := store.Config{Path: *db, MaxDocumentBytes: number("JOCASTA_MAX_DOCUMENT_BYTES", 16<<20), MaxStorageBytes: number("JOCASTA_MAX_STORAGE_BYTES", 10<<30), MinFreeBytes: number("JOCASTA_MIN_FREE_BYTES", 1<<30)}
+	cfg := store.Config{Path: *db, MaxDocumentBytes: number("JOCASTA_MAX_DOCUMENT_BYTES", 16<<20), MaxStorageBytes: number("JOCASTA_MAX_STORAGE_BYTES", 10<<30), MinFreeBytes: number("JOCASTA_MIN_FREE_BYTES", 1<<30), Maintenance: mode != "serve"}
 	s, err := store.Open(cfg)
 	if err != nil {
 		log.Fatal(err)

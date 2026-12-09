@@ -33,6 +33,7 @@ func TestSchemaOneMigrationBacksUpAndPreservesAuthority(t *testing.T) {
 		t.Fatal(e)
 	}
 	// Recreate the exact v1 schema: mapping is the only schema2 addition.
+	downgradeToSchemaTwo(t, s)
 	if _, e = s.db.Exec("DROP TABLE search_rows; PRAGMA user_version=1;"); e != nil {
 		t.Fatal(e)
 	}
@@ -55,7 +56,7 @@ func TestSchemaOneMigrationBacksUpAndPreservesAuthority(t *testing.T) {
 	if e = backup.QueryRow("PRAGMA user_version").Scan(&version); e != nil || version != 1 {
 		t.Fatalf("backup schema %d %v", version, e)
 	}
-	if e = s.db.QueryRow("PRAGMA user_version").Scan(&version); e != nil || version != 2 {
+	if e = s.db.QueryRow("PRAGMA user_version").Scan(&version); e != nil || version != 3 {
 		t.Fatalf("migrated schema %d %v", version, e)
 	}
 	got, e := s.Get(ctx, "demo/original.md", "", 0)
