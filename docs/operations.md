@@ -104,8 +104,16 @@ The first start of a schema 3 binary on a schema 2 database:
    that each compact form decodes back to the exact original bytes;
 4. runs `VACUUM` to return the freed pages, then truncates the WAL.
 
+Only the server (`jocastad serve`) creates or upgrades a database. The
+maintenance commands (`backup`, `reindex`, `archive-inactive`) may run beside a
+live server, so they never migrate: they refuse any schema but 3. Stop every
+older server before starting the new one. Openers serialize schema work on
+`jocasta.db.lock` next to the database, so concurrent starts upgrade once.
+
 The server does not listen until this finishes; progress is logged every 2048
-revisions. On the homelab corpus (25,058 revisions, 3.1 GB) it took about 9
+revisions. Whenever a quarter of the file (and at least 4 MiB) is free pages,
+start-up runs `VACUUM`, so an upgrade interrupted before step 4 still reclaims
+its space on the next start. On the homelab corpus (25,058 revisions, 3.1 GB) it took about 9
 minutes on a busy host and produced a 225 MB database. Interruption is safe:
 converted rows are self-consistent, legacy rows stay readable, and the next
 start resumes. Schema 2 binaries refuse schema 3, so a rollback restores the

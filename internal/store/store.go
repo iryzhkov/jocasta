@@ -28,7 +28,30 @@ import (
 type Config struct {
 	Path                                            string
 	MaxDocumentBytes, MaxStorageBytes, MinFreeBytes int64
+	// Maintenance marks a command that may run beside a live server, such as
+	// `jocastad backup`. It never creates, upgrades or compacts the database
+	// and refuses any schema but the current one: only the server upgrades,
+	// so an older server is never left running on a newer schema.
+	Maintenance bool
 }
+
+// schemaVersion is the user_version this binary reads and writes.
+const schemaVersion = 3
+
+// lockSchema serializes schema creation, upgrade and compaction across
+// processes. Waiting openers re-read user_version once they hold it.
+func lockSchema(path string) (*os.File, error) {
+	f, err := os.OpenFile(path+".lock", os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		return nil, err
+	}
+	if err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
+		f.Close()
+		return nil, err
+	}
+	return f, nil
+}
+
 type Store struct {
 	db        *sql.DB
 	cfg       Config
@@ -47,9 +70,18 @@ func Open(cfg Config) (*Store, error) {
 	if cfg.MinFreeBytes == 0 {
 		cfg.MinFreeBytes = 1 << 30
 	}
-	if err := os.MkdirAll(filepath.Dir(cfg.Path), 0700); err != nil {
+	if cfg.Maintenance {
+		if _, err := os.Stat(cfg.Path); err != nil {
+			return nil, fmt.Errorf("maintenance requires an existing database: %w", err)
+		}
+	} else if err := os.MkdirAll(filepath.Dir(cfg.Path), 0700); err != nil {
 		return nil, err
 	}
+	lock, err := lockSchema(cfg.Path)
+	if err != nil {
+		return nil, err
+	}
+	defer lock.Close()
 	file, err := os.OpenFile(cfg.Path, os.O_CREATE|os.O_RDWR, 0600)
 	if err != nil {
 		return nil, err
@@ -70,10 +102,15 @@ func Open(cfg Config) (*Store, error) {
 	if err = db.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
 		return fail(err)
 	}
-	if version > 3 {
-		return fail(fmt.Errorf("unsupported database schema %d; binary supports 3", version))
+	if version > schemaVersion {
+		return fail(fmt.Errorf("unsupported database schema %d; binary supports %d", version, schemaVersion))
 	}
-	if _, err = db.Exec("PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;"); err != nil {
+	if cfg.Maintenance && version != schemaVersion {
+		return fail(fmt.Errorf("database schema %d; maintenance needs schema %d: stop older servers, then start this version's server to upgrade", version, schemaVersion))
+	}
+	// journal_size_limit truncates the WAL after checkpoints, so a large
+	// transaction such as VACUUM does not leave a large WAL file behind.
+	if _, err = db.Exec("PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON; PRAGMA journal_size_limit=67108864;"); err != nil {
 		return fail(err)
 	}
 	if version == 0 {
@@ -135,22 +172,51 @@ func Open(cfg Config) (*Store, error) {
 	if _, err = db.Exec("CREATE TABLE IF NOT EXISTS activity(id TEXT PRIMARY KEY,last_active TEXT NOT NULL); INSERT OR IGNORE INTO activity SELECT id,strftime('%Y-%m-%dT%H:%M:%fZ','now') FROM documents;"); err != nil {
 		return fail(err)
 	}
+	if cfg.Maintenance {
+		return s, nil
+	}
 	started := time.Now()
 	converted, err := s.compactRevisions(context.Background())
 	if err != nil {
 		return fail(fmt.Errorf("revision compaction: %w", err))
 	}
 	if converted > 0 {
-		log.Printf("revision compaction: %d revisions converted in %s; vacuuming", converted, time.Since(started).Round(time.Second))
-		started = time.Now()
-		// Return the pages freed by compaction to the filesystem, then truncate
-		// the WAL that VACUUM wrote through.
-		if _, err = db.Exec("VACUUM; PRAGMA wal_checkpoint(TRUNCATE);"); err != nil {
-			return fail(fmt.Errorf("vacuum after revision compaction: %w", err))
-		}
-		log.Printf("revision compaction: vacuum finished in %s", time.Since(started).Round(time.Second))
+		log.Printf("revision compaction: %d revisions converted in %s", converted, time.Since(started).Round(time.Second))
+	}
+	if err = s.reclaim(); err != nil {
+		return fail(err)
 	}
 	return s, nil
+}
+
+// reclaim vacuums when at least a quarter of the file (and 4 MiB) is free
+// pages. It keys on the file's state rather than on this run's work, so a
+// restart after compaction but before VACUUM still reclaims the space.
+func (s *Store) reclaim() error {
+	var pages, free, size int64
+	for pragma, v := range map[string]*int64{"page_count": &pages, "freelist_count": &free, "page_size": &size} {
+		if err := s.db.QueryRow("PRAGMA " + pragma).Scan(v); err != nil {
+			return err
+		}
+	}
+	if free*4 < pages || free*size < 4<<20 {
+		return nil
+	}
+	started := time.Now()
+	if _, err := s.db.Exec("VACUUM"); err != nil {
+		return fmt.Errorf("vacuum of %d free pages: %w", free, err)
+	}
+	var busy, logged, checkpointed int64
+	if err := s.db.QueryRow("PRAGMA wal_checkpoint(TRUNCATE)").Scan(&busy, &logged, &checkpointed); err != nil {
+		return err
+	}
+	log.Printf("vacuum reclaimed %d of %d pages in %s", free, pages, time.Since(started).Round(time.Second))
+	if busy != 0 {
+		// A reader held the WAL; later checkpoints finish the work and
+		// journal_size_limit then truncates the file.
+		log.Printf("WAL truncation deferred: %d of %d frames checkpointed while a reader was active", checkpointed, logged)
+	}
+	return nil
 }
 func (s *Store) Close() error { return s.db.Close() }
 func NormalizePath(path string) (string, error) {

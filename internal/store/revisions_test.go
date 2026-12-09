@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/iryzhkov/jocasta/pkg/api"
@@ -332,6 +333,119 @@ func TestSchemaTwoMigrationCompactsHistory(t *testing.T) {
 		t.Fatal(e)
 	}
 	requireRevisions(t, s, id, append(want, next))
+}
+
+// schemaTwoDatabase returns the path of a closed schema 2 database holding one
+// document history.
+func schemaTwoDatabase(t *testing.T) (string, string, []string) {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "v2.db")
+	s, e := Open(Config{Path: path, MinFreeBytes: 1})
+	if e != nil {
+		t.Fatal(e)
+	}
+	id, want := history(t, s, "project/concurrent.md", 64<<10, 40)
+	downgradeToSchemaTwo(t, s)
+	s.Close()
+	return path, id, want
+}
+
+func TestConcurrentOpenersUpgradeOnce(t *testing.T) {
+	path, id, want := schemaTwoDatabase(t)
+	stores := make([]*Store, 3)
+	errs := make([]error, 3)
+	var wg sync.WaitGroup
+	for i := range stores {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			stores[i], errs[i] = Open(Config{Path: path, MinFreeBytes: 1})
+		}(i)
+	}
+	wg.Wait()
+	for i, e := range errs {
+		if e != nil {
+			t.Fatalf("opener %d: %v", i, e)
+		}
+		defer stores[i].Close()
+	}
+	backups, _ := filepath.Glob(path + ".pre-v3.*.db")
+	if len(backups) != 1 {
+		t.Fatalf("pre-migration backups %v", backups)
+	}
+	for _, s := range stores {
+		requireRevisions(t, s, id, want)
+	}
+}
+
+func TestMaintenanceOpenNeverUpgrades(t *testing.T) {
+	path, id, want := schemaTwoDatabase(t)
+	if _, e := Open(Config{Path: path, MinFreeBytes: 1, Maintenance: true}); e == nil || !strings.Contains(e.Error(), "maintenance needs schema 3") {
+		t.Fatalf("maintenance open of schema 2: %v", e)
+	}
+	db, e := sql.Open("sqlite", path)
+	if e != nil {
+		t.Fatal(e)
+	}
+	var version int
+	if e = db.QueryRow("PRAGMA user_version").Scan(&version); e != nil || version != 2 {
+		t.Fatalf("maintenance changed schema to %d %v", version, e)
+	}
+	db.Close()
+	if backups, _ := filepath.Glob(path + ".pre-v3.*.db"); len(backups) != 0 {
+		t.Fatalf("maintenance wrote a migration backup %v", backups)
+	}
+	missing := filepath.Join(t.TempDir(), "missing.db")
+	if _, e = Open(Config{Path: missing, MinFreeBytes: 1, Maintenance: true}); e == nil {
+		t.Fatal("maintenance opened a missing database")
+	}
+	if _, e = os.Stat(missing); !os.IsNotExist(e) {
+		t.Fatalf("maintenance created %s: %v", missing, e)
+	}
+	// After the server upgrades, maintenance opens and reads normally.
+	s, e := Open(Config{Path: path, MinFreeBytes: 1})
+	if e != nil {
+		t.Fatal(e)
+	}
+	s.Close()
+	m, e := Open(Config{Path: path, MinFreeBytes: 1, Maintenance: true})
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer m.Close()
+	requireRevisions(t, m, id, want)
+}
+
+func TestReclaimAfterInterruptedCompaction(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "reclaim.db")
+	s, e := Open(Config{Path: path, MinFreeBytes: 1})
+	if e != nil {
+		t.Fatal(e)
+	}
+	// Large enough that the freed pages pass reclaim's 4 MiB floor.
+	id, want := history(t, s, "project/reclaim.md", 256<<10, 40)
+	legacyRevisions(t, s, "1=1")
+	if _, e = s.db.Exec("VACUUM"); e != nil {
+		t.Fatal(e)
+	}
+	// Compaction finishes, then the process stops before VACUUM.
+	if n, e := s.compactRevisions(context.Background()); e != nil || n != 40 {
+		t.Fatalf("compaction %d %v", n, e)
+	}
+	var free int
+	if e = s.db.QueryRow("PRAGMA freelist_count").Scan(&free); e != nil || free == 0 {
+		t.Fatalf("expected free pages before restart: %d %v", free, e)
+	}
+	s.Close()
+	s, e = Open(Config{Path: path, MinFreeBytes: 1})
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer s.Close()
+	if e = s.db.QueryRow("PRAGMA freelist_count").Scan(&free); e != nil || free != 0 {
+		t.Fatalf("restart left %d free pages: %v", free, e)
+	}
+	requireRevisions(t, s, id, want)
 }
 
 func fileSize(t *testing.T, path string) int64 {
