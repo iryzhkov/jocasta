@@ -81,6 +81,38 @@ Before any schema upgrade, take and verify an online backup. Older binaries
 refuse newer schemas; do not force a downgrade. Rolling back a binary does not
 roll back data.
 
+## Revision storage (schema 3)
+
+Schema 3 stores each revision's content zstd-compressed in `revisions.body`,
+with its metadata (content omitted) in `revisions.snapshot`. Revisions 1, 33,
+65, ... of a document are keyframes compressed on their own; every other
+revision is compressed with the previous revision's content as a raw zstd
+dictionary, so it stores little more than the edit. Reading a revision decodes
+forward from the nearest keyframe (at most 31 steps) and checks the result
+against the recorded content hash, so damaged history is refused rather than
+returned. Document IDs, revision numbers and `ID@REVISION` references do not
+change. The full-text index is contentless: it keeps only the inverted index,
+because `documents` already holds every current text.
+
+The first start of a schema 3 binary on a schema 2 database:
+
+1. writes `jocasta.db.pre-v3.<UTC time>.db` next to the database with
+   `VACUUM INTO` (needs free space for one full copy plus `JOCASTA_MIN_FREE_BYTES`);
+2. adds the two revision columns, rebuilds the contentless search index and
+   sets `user_version=3` in one transaction;
+3. converts every legacy revision row in transactions of 128 rows, verifying
+   that each compact form decodes back to the exact original bytes;
+4. runs `VACUUM` to return the freed pages, then truncates the WAL.
+
+The server does not listen until this finishes; progress is logged every 2048
+revisions. On the homelab corpus (25,058 revisions, 3.1 GB) it took about 9
+minutes on a busy host and produced a 225 MB database. Interruption is safe:
+converted rows are self-consistent, legacy rows stay readable, and the next
+start resumes. Schema 2 binaries refuse schema 3, so a rollback restores the
+`pre-v3` file (or a schema 2 recovery point) and accounts for later writes.
+Keep the `pre-v3` file until a schema 3 backup has been restored and verified,
+then move it to cold storage.
+
 ## Import from existing files
 
 Do not import until both service recovery and fleet fetch/search have passed.

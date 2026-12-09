@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"strings"
@@ -69,8 +70,8 @@ func Open(cfg Config) (*Store, error) {
 	if err = db.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
 		return fail(err)
 	}
-	if version > 2 {
-		return fail(fmt.Errorf("unsupported database schema %d; binary supports 2", version))
+	if version > 3 {
+		return fail(fmt.Errorf("unsupported database schema %d; binary supports 3", version))
 	}
 	if _, err = db.Exec("PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;"); err != nil {
 		return fail(err)
@@ -78,38 +79,76 @@ func Open(cfg Config) (*Store, error) {
 	if version == 0 {
 		_, err = db.Exec(`BEGIN IMMEDIATE;
  CREATE TABLE IF NOT EXISTS documents(id TEXT PRIMARY KEY, revision INTEGER NOT NULL, path TEXT NOT NULL UNIQUE, title TEXT NOT NULL, kind TEXT NOT NULL, archived INTEGER NOT NULL, updated_at TEXT NOT NULL, snapshot TEXT NOT NULL);
- CREATE TABLE IF NOT EXISTS revisions(id TEXT NOT NULL, revision INTEGER NOT NULL, snapshot TEXT NOT NULL, PRIMARY KEY(id,revision));
+ CREATE TABLE IF NOT EXISTS revisions(id TEXT NOT NULL, revision INTEGER NOT NULL, snapshot TEXT NOT NULL, encoding INTEGER, body BLOB, PRIMARY KEY(id,revision));
  CREATE TABLE IF NOT EXISTS paths(path TEXT PRIMARY KEY,id TEXT NOT NULL REFERENCES documents(id));
  CREATE TABLE IF NOT EXISTS receipts(actor TEXT NOT NULL,key TEXT NOT NULL,digest TEXT NOT NULL,response TEXT NOT NULL,created_at TEXT NOT NULL,PRIMARY KEY(actor,key));
  CREATE TABLE IF NOT EXISTS activity(id TEXT PRIMARY KEY, last_active TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS state(singleton INTEGER PRIMARY KEY CHECK(singleton=1),generation INTEGER NOT NULL);
  INSERT OR IGNORE INTO state VALUES(1,0);
- CREATE VIRTUAL TABLE IF NOT EXISTS search USING fts5(id UNINDEXED,path,title,content,tokenize='unicode61');
+ ` + createSearch + `
  CREATE TABLE search_rows(rowid INTEGER PRIMARY KEY,id TEXT NOT NULL UNIQUE);
- PRAGMA user_version=2; COMMIT;`)
+ PRAGMA user_version=3; COMMIT;`)
 		if err != nil {
 			return fail(err)
 		}
 	}
-	if version == 1 {
-		// Backup the authoritative database through SQLite before changing its schema.
-		backup := cfg.Path + ".pre-v2." + time.Now().UTC().Format("20060102T150405.000000000") + ".db"
+	// Back up the authoritative database through SQLite before changing its schema.
+	backupBefore := func(schema int) (string, error) {
+		backup := fmt.Sprintf("%s.pre-v%d.%s.db", cfg.Path, schema, time.Now().UTC().Format("20060102T150405.000000000"))
 		usage, e := s.DiskUsage()
 		if e != nil {
-			return fail(e)
+			return "", e
 		}
 		if usage.FreeBytes-usage.DatabaseBytes-usage.WALBytes < cfg.MinFreeBytes {
-			return fail(&api.Error{Code: "storage_full", Message: "insufficient migration backup headroom"})
+			return "", &api.Error{Code: "storage_full", Message: "insufficient migration backup headroom"}
 		}
+		started := time.Now()
 		if e = s.Backup(context.Background(), backup); e != nil {
-			return fail(fmt.Errorf("pre-migration backup: %w", e))
+			return "", fmt.Errorf("pre-migration backup: %w", e)
+		}
+		log.Printf("schema %d migration: pre-migration backup %s written in %s", schema, backup, time.Since(started).Round(time.Second))
+		return backup, nil
+	}
+	if version == 1 {
+		backup, e := backupBefore(2)
+		if e != nil {
+			return fail(e)
 		}
 		if _, e = db.Exec("BEGIN IMMEDIATE; CREATE TABLE search_rows(rowid INTEGER PRIMARY KEY,id TEXT NOT NULL UNIQUE); INSERT INTO search_rows SELECT rowid,id FROM search; PRAGMA user_version=2; COMMIT;"); e != nil {
 			return fail(fmt.Errorf("schema 2 migration failed; backup %s: %w", backup, e))
 		}
+		version = 2
+	}
+	if version == 2 {
+		// Schema 3 stores revision content compressed and delta-encoded (see
+		// revisions.go); existing rows keep their full JSON until compacted
+		// below. It also rebuilds the full-text index without its own copy of
+		// every document's text.
+		backup, e := backupBefore(3)
+		if e != nil {
+			return fail(e)
+		}
+		if _, e = db.Exec("BEGIN IMMEDIATE; ALTER TABLE revisions ADD COLUMN encoding INTEGER; ALTER TABLE revisions ADD COLUMN body BLOB; DROP TABLE search; " + createSearch + " DELETE FROM search_rows; " + fillSearch + " UPDATE state SET generation=generation+1 WHERE singleton=1; PRAGMA user_version=3; COMMIT;"); e != nil {
+			return fail(fmt.Errorf("schema 3 migration failed; backup %s: %w", backup, e))
+		}
 	}
 	if _, err = db.Exec("CREATE TABLE IF NOT EXISTS activity(id TEXT PRIMARY KEY,last_active TEXT NOT NULL); INSERT OR IGNORE INTO activity SELECT id,strftime('%Y-%m-%dT%H:%M:%fZ','now') FROM documents;"); err != nil {
 		return fail(err)
+	}
+	started := time.Now()
+	converted, err := s.compactRevisions(context.Background())
+	if err != nil {
+		return fail(fmt.Errorf("revision compaction: %w", err))
+	}
+	if converted > 0 {
+		log.Printf("revision compaction: %d revisions converted in %s; vacuuming", converted, time.Since(started).Round(time.Second))
+		started = time.Now()
+		// Return the pages freed by compaction to the filesystem, then truncate
+		// the WAL that VACUUM wrote through.
+		if _, err = db.Exec("VACUUM; PRAGMA wal_checkpoint(TRUNCATE);"); err != nil {
+			return fail(fmt.Errorf("vacuum after revision compaction: %w", err))
+		}
+		log.Printf("revision compaction: vacuum finished in %s", time.Since(started).Round(time.Second))
 	}
 	return s, nil
 }
@@ -163,8 +202,18 @@ func Title(d api.Document) string {
 	return string(r)
 }
 
+// The full-text index is contentless (schema 3): it holds only the inverted
+// index and never returns column values, because documents already keeps the
+// text. Rows are therefore keyed by the documents rowid on rebuild, and
+// search_rows maps them back to document IDs.
+const (
+	createSearch = "CREATE VIRTUAL TABLE IF NOT EXISTS search USING fts5(id UNINDEXED,path,title,content,tokenize='unicode61',content='',contentless_delete=1);"
+	fillSearch   = "INSERT INTO search(rowid,id,path,title,content) SELECT rowid,id,path,title,json_extract(snapshot,'$.content') FROM documents; INSERT INTO search_rows(rowid,id) SELECT rowid,id FROM documents;"
+)
+
 type querier interface {
 	QueryRowContext(context.Context, string, ...any) *sql.Row
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
 }
 
 func resolve(ctx context.Context, q querier, path, id string, revision int64) (api.Document, bool, error) {
@@ -195,18 +244,19 @@ func resolve(ctx context.Context, q querier, path, id string, revision int64) (a
 			return d, false, notFound(sql.ErrNoRows)
 		}
 	}
-	query := "SELECT snapshot FROM documents WHERE id=?"
-	args := []any{id}
 	if revision > 0 {
-		query = "SELECT snapshot FROM revisions WHERE id=? AND revision=?"
-		args = append(args, revision)
-	}
-	var raw string
-	if err := q.QueryRowContext(ctx, query, args...).Scan(&raw); err != nil {
-		return d, false, notFound(err)
-	}
-	if err := json.Unmarshal([]byte(raw), &d); err != nil {
-		return d, false, err
+		var err error
+		if d, err = loadRevision(ctx, q, id, revision); err != nil {
+			return d, false, err
+		}
+	} else {
+		var raw string
+		if err := q.QueryRowContext(ctx, "SELECT snapshot FROM documents WHERE id=?", id).Scan(&raw); err != nil {
+			return d, false, notFound(err)
+		}
+		if err := json.Unmarshal([]byte(raw), &d); err != nil {
+			return d, false, err
+		}
 	}
 	if !allowedPath(ctx, d.Path) {
 		return api.Document{}, false, notFound(sql.ErrNoRows)
@@ -323,6 +373,9 @@ func (s *Store) mutate(ctx context.Context, actor, key string, m api.Mutation, e
 	}
 	var d api.Document
 	var alias bool
+	// superseded is the content of the revision this write replaces; the new
+	// revision is stored as a delta against it.
+	var superseded *string
 	changed := true
 	switch m.Operation {
 	case "create":
@@ -361,6 +414,7 @@ func (s *Store) mutate(ctx context.Context, actor, key string, m api.Mutation, e
 			return empty, &api.Error{Code: "conflict", Message: "document changed; reread and reconcile", ExpectedRevision: m.IfRevision, CurrentRevision: d.Revision, ID: d.ID, Actor: d.Actor}
 		}
 		old := d
+		superseded = &old.Content
 		if edit != nil {
 			start, end := 0, len(d.Content)
 			if edit.Section != nil {
@@ -455,7 +509,7 @@ func (s *Store) mutate(ctx context.Context, actor, key string, m api.Mutation, e
 		if _, err = tx.ExecContext(ctx, "INSERT OR IGNORE INTO paths VALUES(?,?)", d.Path, d.ID); err != nil {
 			return empty, err
 		}
-		if _, err = tx.ExecContext(ctx, "INSERT INTO revisions VALUES(?,?,?)", d.ID, d.Revision, string(snapshot)); err != nil {
+		if err = insertRevision(ctx, tx, d, superseded); err != nil {
 			return empty, err
 		}
 		// A new document cannot have a projection. FTS5's UNINDEXED id is not
@@ -532,10 +586,7 @@ func (s *Store) Reindex(ctx context.Context) error {
 	if _, err = tx.ExecContext(ctx, "DELETE FROM search"); err != nil {
 		return err
 	}
-	if _, err = tx.ExecContext(ctx, "INSERT INTO search(id,path,title,content) SELECT id,path,title,json_extract(snapshot,'$.content') FROM documents"); err != nil {
-		return err
-	}
-	if _, err = tx.ExecContext(ctx, "INSERT INTO search_rows SELECT rowid,id FROM search"); err != nil {
+	if _, err = tx.ExecContext(ctx, fillSearch); err != nil {
 		return err
 	}
 	_, err = tx.ExecContext(ctx, "UPDATE state SET generation=generation+1 WHERE singleton=1")
