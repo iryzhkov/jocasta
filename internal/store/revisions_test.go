@@ -410,6 +410,30 @@ func TestSymlinkedOpenerUsesTheResolvedPath(t *testing.T) {
 	requireRevisions(t, s, id, want)
 }
 
+func TestOpenRefusesAmbiguousPaths(t *testing.T) {
+	dir := t.TempDir()
+	dangling := filepath.Join(dir, "dangling.db")
+	if e := os.Symlink(filepath.Join(dir, "absent", "jocasta.db"), dangling); e != nil {
+		t.Fatal(e)
+	}
+	question := filepath.Join(dir, "jocasta?archive.db")
+	viaLink := filepath.Join(dir, "current.db")
+	if e := os.WriteFile(question, nil, 0600); e != nil {
+		t.Fatal(e)
+	}
+	if e := os.Symlink(question, viaLink); e != nil {
+		t.Fatal(e)
+	}
+	for path, message := range map[string]string{dangling: "dangling symlink", question: "must not contain", viaLink: "must not contain"} {
+		if _, e := Open(Config{Path: path, MinFreeBytes: 1}); e == nil || !strings.Contains(e.Error(), message) {
+			t.Fatalf("%s: %v", path, e)
+		}
+	}
+	if _, e := os.Stat(filepath.Join(dir, "jocasta")); !os.IsNotExist(e) {
+		t.Fatalf("a truncated DSN path was created: %v", e)
+	}
+}
+
 func TestMaintenanceOpenNeverUpgrades(t *testing.T) {
 	path, id, want := schemaTwoDatabase(t)
 	if _, e := Open(Config{Path: path, MinFreeBytes: 1, Maintenance: true}); e == nil || !strings.Contains(e.Error(), "maintenance needs schema 3") {

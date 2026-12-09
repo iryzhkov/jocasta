@@ -50,7 +50,12 @@ func lockSchema(path string) (*os.File, error) {
 	f, err := os.OpenFile(name, os.O_CREATE|os.O_RDWR, 0644)
 	if err == nil {
 		// The umask may have narrowed the mode; only the owner can widen it.
-		f.Chmod(0644)
+		if err = f.Chmod(0644); err != nil {
+			if info, serr := f.Stat(); serr != nil || info.Mode().Perm()&0044 != 0044 {
+				f.Close()
+				return nil, fmt.Errorf("schema lock %s is not world-readable (chmod 0644 it): %w", name, err)
+			}
+		}
 	} else {
 		if f, err = os.Open(name); err != nil {
 			return nil, fmt.Errorf("schema lock %s: %w", name, err)
@@ -85,6 +90,13 @@ func Open(cfg Config) (*Store, error) {
 	// disk checks all refer to the file SQLite actually opens.
 	if resolved, err := filepath.EvalSymlinks(cfg.Path); err == nil {
 		cfg.Path = resolved
+	} else if info, lerr := os.Lstat(cfg.Path); lerr == nil && info.Mode()&os.ModeSymlink != 0 {
+		// Creating through a dangling link would lock the alias, not the target.
+		return nil, fmt.Errorf("database path %s is a dangling symlink", cfg.Path)
+	}
+	// The driver treats everything after '?' as connection parameters.
+	if strings.ContainsRune(cfg.Path, '?') {
+		return nil, fmt.Errorf("database path %s must not contain '?'", cfg.Path)
 	}
 	if cfg.Maintenance {
 		if _, err := os.Stat(cfg.Path); err != nil {
